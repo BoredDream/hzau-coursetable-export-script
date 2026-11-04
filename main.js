@@ -1,8 +1,7 @@
-(function () {
-  console.log("=== 正在启动：含任课老师补全的课表提取程序 ===");
+(async function () {
+  console.log("=== HZAU 周课表导出：启动 ===");
 
-  // 1. 基础配置
-  const TERM_START = new Date('2026-03-02'); 
+  // ---------- 配置 ----------
   const START_TIMES = {
     1: "08:00", 2: "08:55", 3: "10:00", 4: "10:55",
     5: "14:30", 6: "15:25", 7: "16:30", 8: "17:25",
@@ -13,139 +12,242 @@
     5: "15:15", 6: "16:10", 7: "17:15", 8: "18:10",
     9: "19:45", 10: "20:35", 11: "21:25", 12: "22:15"
   };
+  const MAX_WEEKS = 30;
+  const WAIT_MS = 6000;
 
-  const table = document.querySelector('.schedule-table table');
-  if (!table) {
-    console.error("❌ 未找到课表表格，请检查 iframe 环境。");
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // ---------- 周课表 DOM 访问 ----------
+  // 结构: .schedule-week > i.icon-button-left | span 第N周 | span （起 ~ 止） | i.icon-button-right
+  //       .schedule-table table > tr[0]=表头(星期一~日), tr[1..12]=第1..12节,
+  //       td[0]=节次, td[1..7]=周一~周日, 课程: td > div.course > p(名称) p(地点) p.mt5(教师)
+  const weekBar = () => document.querySelector('.schedule-box .schedule-week');
+  if (!weekBar()) {
+    console.error("❌ 未找到周课表，请确认已切换到【周课表】且页面处于课表所在文档。");
     return;
   }
 
-  // --- 第一步：收集所有唯一的课程名称 ---
-  const uniqueCourseNames = new Set();
-  const allCourseItems = document.querySelectorAll('.course-item');
-  allCourseItems.forEach(item => {
-    const name = (item.querySelector('.name span:last-child') || item.querySelector('.name')).innerText.trim();
-    if (name && name !== '未识别') uniqueCourseNames.add(name);
-  });
+  const fmt = (d) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
-  // --- 第二步：人工填写老师名称 ---
-  const teacherMap = {};
-  console.log(`📝 发现 ${uniqueCourseNames.size} 门不同课程，请在弹窗中填写老师。`);
-  uniqueCourseNames.forEach(course => {
-    const teacher = prompt(`请输入课程【${course}】的任课老师名字：\n（若不清楚可直接按确定留空）`, "");
-    teacherMap[course] = teacher ? teacher.trim() : "";
-  });
+  function readWeekInfo() {
+    const spans = weekBar().querySelectorAll('span');
+    const label = spans[0]?.innerText || '';
+    const range = spans[1]?.innerText || '';
+    const wm = label.match(/(\d+)/);
+    const dm = range.match(/(\d{4})-(\d{2})-(\d{2})/);
+    if (!wm || !dm) return null;
+    return {
+      week: parseInt(wm[1], 10),
+      monday: new Date(+dm[1], +dm[2] - 1, +dm[3]), // 本地时间，避免 UTC 偏移
+      key: label.trim() + range.trim()
+    };
+  }
 
-  const finalRecords = [];
-  const rows = [...table.querySelectorAll('tr')].slice(1);
+  function parseCurrentWeek(info) {
+    const table = document.querySelector('.schedule-box .schedule-table table');
+    const records = [];
+    if (!table) return records;
+    const rows = [...table.querySelectorAll('tr')];
+    rows.forEach((tr, rowIdx) => {
+      if (rowIdx === 0) return;
+      [...tr.children].forEach((td, colIdx) => {
+        if (colIdx === 0) return;
+        td.querySelectorAll('.course').forEach((div) => {
+          const ps = div.querySelectorAll('p');
+          const name = (ps[0]?.innerText || '').trim();
+          if (!name) return;
+          const location = (ps[1]?.innerText || '').trim();
+          const teacher = [...div.querySelectorAll('p.mt5')]
+            .map((p) => p.innerText.trim()).filter(Boolean).join(' ');
 
-  // --- 第三步：深度解析并合并老师信息 ---
-  rows.forEach((tr) => {
-    const cells = tr.querySelectorAll('td');
-    cells.forEach((td, colIndex) => {
-      if (colIndex === 0) return;
-      const weekday = colIndex;
+          const startSec = parseInt(tr.children[0].innerText.trim(), 10) || rowIdx;
+          const rowH = tr.getBoundingClientRect().height || 40;
+          const span = Math.max(1, Math.round((div.getBoundingClientRect().height + 1) / rowH));
+          const endSec = Math.min(12, startSec + span - 1);
 
-      const items = td.querySelectorAll('.course-item');
-      items.forEach((item) => {
-        const name = (item.querySelector('.name span:last-child') || item.querySelector('.name')).innerText.trim();
-        const timeText = item.querySelector('.el-icon-time + span')?.innerText.trim() || '';
-        const location = item.querySelector('.el-icon-location-outline + span')?.innerText.trim() || '';
-        const teacherName = teacherMap[name] || "";
+          const date = new Date(info.monday);
+          date.setDate(info.monday.getDate() + (colIdx - 1));
 
-        const secMatch = timeText.match(/[（\(](\d+)-?(\d*)节[）\)]/);
-        if (!secMatch) return;
-        const startSec = parseInt(secMatch[1]);
-        const endSec = secMatch[2] ? parseInt(secMatch[2]) : startSec;
-
-        const weekPart = timeText.replace(/^[（\(].*?节[）\)]\s*/, '');
-        const segments = weekPart.split(/[,，]/);
-
-        segments.forEach(seg => {
-          let parity = 0;
-          if (seg.includes('单')) parity = 1;
-          if (seg.includes('双')) parity = 2;
-
-          const rangeMatch = seg.match(/(\d+)-?(\d*)/);
-          if (!rangeMatch) return;
-          const startW = parseInt(rangeMatch[1]);
-          const endW = rangeMatch[2] ? parseInt(rangeMatch[2]) : startW;
-
-          for (let w = startW; w <= endW; w++) {
-            if (parity === 1 && w % 2 === 0) continue;
-            if (parity === 2 && w % 2 !== 0) continue;
-
-            let d = new Date(TERM_START);
-            d.setDate(TERM_START.getDate() + (w - 1) * 7 + (weekday - 1));
-            const dateRaw = d.toISOString().split('T')[0];
-
-            // 格式：课程名 (老师名字)
-            const fullSubject = teacherName ? `${name} (${teacherName})` : name;
-
-            finalRecords.push({
-              Subject: fullSubject,
-              StartDate: d,
-              DateRaw: dateRaw,
-              StartT: START_TIMES[startSec],
-              EndT: END_TIMES[endSec],
-              Location: location,
-              Description: `第${w}周 | 教师: ${teacherName || '未填写'}`
-            });
-          }
+          records.push({
+            Subject: name,
+            Teacher: teacher,
+            Date: fmt(date),
+            StartT: START_TIMES[startSec],
+            EndT: END_TIMES[endSec],
+            Location: location,
+            Week: info.week,
+            Sections: `${startSec}-${endSec}`
+          });
         });
       });
     });
-  });
+    return records;
+  }
 
-  // --- 第四步：构建 HTML 预览与多格式导出 ---
+  // ---------- 加载判断 ----------
+  // 页面是否仍在加载（Element UI 的 loading 遮罩 / 表格缺失）
+  const isLoading = () => {
+    const mask = document.querySelector('.schedule-box .el-loading-mask, .card-Common_Schedule .el-loading-mask');
+    if (mask && getComputedStyle(mask).display !== 'none') return true;
+    return !document.querySelector('.schedule-box .schedule-table table tr');
+  };
+  const tableSig = () =>
+    (document.querySelector('.schedule-box .schedule-table table')?.innerText || '') + '|' +
+    document.querySelectorAll('.schedule-box .course').length;
+
+  // 等待“指定周”加载完成：周标签 == expectWeek（若给定），无 loading，且表格内容连续稳定
+  // 返回 info；超时返回 null
+  async function waitLoaded(expectWeek, timeout = 30000) {
+    const t0 = Date.now();
+    let last = null, stableSince = 0;
+    while (Date.now() - t0 < timeout) {
+      await sleep(200);
+      const info = readWeekInfo();
+      if (!info || (expectWeek != null && info.week !== expectWeek) || isLoading()) {
+        last = null; stableSince = 0; continue;
+      }
+      const sig = info.key + tableSig();
+      if (sig !== last) { last = sig; stableSince = Date.now(); continue; }
+      if (Date.now() - stableSince >= 600) return info; // 稳定 0.6 秒
+    }
+    return null;
+  }
+
+  // 点击一次翻页，并等待标签变化（不等数据，由 waitLoaded 负责）
+  async function clickNav(dir) {
+    const btn = weekBar()?.querySelector(dir < 0 ? '.icon-button-left' : '.icon-button-right');
+    if (!btn) return false;
+    btn.click();
+    await sleep(dir < 0 ? 120 : 250); // 后退不判断，快速点击
+    return true;
+  }
+
+  // 导航到指定周：后退不做加载判断（快速连点，最后只核对周数）；前进才逐周等待加载
+  async function navigateTo(target, maxSteps = 120) {
+    for (let i = 0; i < maxSteps; i++) {
+      const cur = readWeekInfo();
+      if (!cur) { await sleep(300); continue; }
+      if (cur.week === target) return await waitLoaded(target);
+      if (cur.week > target) {
+        if (!(await clickNav(-1))) return null;
+      } else {
+        if (!(await waitLoaded(null))) continue;
+        if (!(await clickNav(1))) return null;
+      }
+    }
+    return null;
+  }
+
+  // ---------- 遍历所有周 ----------
+  if (!readWeekInfo()) { console.error("❌ 无法解析当前周数/日期。"); return; }
+
+  console.log("⏪ 正在回到第 1 周…");
+  if (!(await navigateTo(1))) { console.error("❌ 无法回到第 1 周，请刷新页面后重试。"); return; }
+
+  const byWeek = new Map();
+  let expected = 1, retries = 0;
+  while (expected <= MAX_WEEKS) {
+    // 1) 等到“第 expected 周”加载完成并稳定
+    const info = await waitLoaded(expected);
+    if (!info) {
+      // 没有周数显示（或一直不是预期周）
+      const cur = readWeekInfo();
+      if (!cur) { console.log("ℹ️ 周数显示消失，提取结束。"); break; }
+      if (cur.week === expected - 1) { console.log('ℹ️ 已无下一周，提取结束。'); break; }
+      if (cur.week !== expected && retries++ < 5) {
+        // 被卡顿重置/回退 → 纠正回到预期周
+        console.warn(`⚠️ 页面停在第${cur.week}周（预期第${expected}周），正在纠正…`);
+        await navigateTo(expected);
+        continue;
+      }
+      console.warn(`⚠️ 第${expected}周加载失败，提取结束。`);
+      break;
+    }
+    retries = 0;
+
+    // 2) 提取，并确认提取期间周数没有变化
+    const recs = parseCurrentWeek(info);
+    const after = readWeekInfo();
+    if (!after || after.key !== info.key) { console.warn("⚠️ 提取期间页面发生变化，重试本周。"); continue; }
+    byWeek.set(info.week, recs);
+    console.log(`✅ 第${info.week}周 (${fmt(info.monday)} 起): ${recs.length} 条`);
+
+    // 3) 翻到下一周；按钮不存在则结束
+    if (!(await clickNav(1))) { console.log("ℹ️ 没有下一周按钮，提取结束。"); break; }
+    expected++;
+  }
+
+  const records = [...byWeek.values()].flat();
+  if (!records.length) { console.warn("⚠️ 没有解析到任何课程。"); return; }
+
+  // ---------- 工具函数 ----------
+  const esc = (s) => String(s).replace(/[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const csvEsc = (s) => `"${String(s).replace(/"/g, '""')}"`;
+  const icsEsc = (s) => String(s).replace(/\\/g, '\\\\').replace(/;/g, '\\;')
+    .replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  const icsDT = (dateStr, timeStr) => dateStr.replace(/-/g, '') + 'T' + timeStr.replace(':', '') + '00';
+  const subjectOf = (r) => (r.Teacher ? `${r.Subject} (${r.Teacher})` : r.Subject);
+  const descOf = (r) => `第${r.Week}周 | ${r.Sections}节 | 教师: ${r.Teacher || '未填写'}`;
+
+  function downloadFile(content, fileName, mimeType) {
+    const blob = new Blob([content], { type: mimeType + ';charset=utf-8;' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  }
+
+  // ---------- 预览 ----------
   const container = document.createElement('div');
   container.style = "position:fixed;top:5%;left:5%;width:90%;height:90%;background:white;z-index:99999;overflow:auto;border:3px solid #007131;padding:25px;box-shadow:0 0 20px rgba(0,0,0,0.3);font-family:sans-serif;border-radius:8px;";
-  
-  let html = `<h2 style="color:#007131">课表解析成功 (含老师信息，共 ${finalRecords.length} 条记录)</h2>`;
-  html += `<div style="margin-bottom:15px;">
-             <button id="dlCSV" style="padding:10px 15px;background:#4CAF50;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:bold;">导出为 CSV (Google日历)</button>
-             <button id="dlICS" style="margin-left:10px;padding:10px 15px;background:#2196F3;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:bold;">导出为 ICS (通用格式)</button>
-             <button id="closeM" style="margin-left:10px;padding:10px 15px;background:#9e9e9e;color:white;border:none;border-radius:4px;cursor:pointer;">关闭预览</button>
-           </div>`;
-  html += `<table border="1" style="width:100%;border-collapse:collapse;font-size:13px;"><tr style="background:#f2f2f2"><th>课程(老师)</th><th>日期</th><th>时间</th><th>地点</th><th>备注</th></tr>`;
-  finalRecords.forEach(r => {
-    html += `<tr><td style="padding:5px">${r.Subject}</td><td>${r.DateRaw}</td><td>${r.StartT}-${r.EndT}</td><td>${r.Location}</td><td>${r.Description}</td></tr>`;
+  let html = `<h2 style="color:#007131">课表解析成功（共 ${byWeek.size} 周，${records.length} 条记录）</h2>
+    <div style="margin-bottom:15px;">
+      <button id="dlCSV" style="padding:10px 15px;background:#4CAF50;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:bold;">导出为 CSV (Google日历)</button>
+      <button id="dlICS" style="margin-left:10px;padding:10px 15px;background:#2196F3;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:bold;">导出为 ICS (通用格式)</button>
+      <button id="closeM" style="margin-left:10px;padding:10px 15px;background:#9e9e9e;color:white;border:none;border-radius:4px;cursor:pointer;">关闭预览</button>
+    </div>
+    <table border="1" style="width:100%;border-collapse:collapse;font-size:13px;"><tr style="background:#f2f2f2"><th>课程(老师)</th><th>日期</th><th>时间</th><th>地点</th><th>备注</th></tr>`;
+  records.forEach((r) => {
+    html += `<tr><td style="padding:5px">${esc(subjectOf(r))}</td><td>${r.Date}</td><td>${r.StartT}-${r.EndT}</td><td>${esc(r.Location)}</td><td>${esc(descOf(r))}</td></tr>`;
   });
   html += `</table>`;
   container.innerHTML = html;
   document.body.appendChild(container);
 
-  // 导出逻辑
-  const formatDateICS = (date, timeStr) => {
-    const [hh, mm] = timeStr.split(':');
-    const d = new Date(date);
-    d.setHours(hh, mm, 0);
-    return d.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
-  };
-
-  document.getElementById('dlCSV').onclick = () => {
-    let csv = "\ufeffSubject,Start Date,Start Time,End Date,End Time,Location,Description\n";
-    finalRecords.forEach(r => {
-      csv += `"${r.Subject}","${r.DateRaw}","${r.StartT}","${r.DateRaw}","${r.EndT}","${r.Location}","${r.Description}"\n`;
+  // ---------- 导出 ----------
+  container.querySelector('#dlCSV').onclick = () => {
+    let csv = "\ufeffSubject,Start Date,Start Time,End Date,End Time,Location,Description\r\n";
+    records.forEach((r) => {
+      csv += [subjectOf(r), r.Date, r.StartT, r.Date, r.EndT, r.Location, descOf(r)].map(csvEsc).join(',') + "\r\n";
     });
-    downloadFile(csv, "university_schedule_plus.csv", "text/csv");
+    downloadFile(csv, "hzau_schedule.csv", "text/csv");
   };
 
-  document.getElementById('dlICS').onclick = () => {
-    let ics = "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//Gemini Schedule Exporter//CN\nCALSCALE:GREGORIAN\nMETHOD:PUBLISH\n";
-    finalRecords.forEach(r => {
-      ics += `BEGIN:VEVENT\nSUMMARY:${r.Subject}\nDTSTART:${formatDateICS(r.StartDate, r.StartT)}\nDTEND:${formatDateICS(r.StartDate, r.EndT)}\nLOCATION:${r.Location}\nDESCRIPTION:${r.Description}\nSTATUS:CONFIRMED\nSEQUENCE:0\nBEGIN:VALARM\nTRIGGER:-PT15M\nACTION:DISPLAY\nDESCRIPTION:Reminder\nEND:VALARM\nEND:VEVENT\n`;
+  container.querySelector('#dlICS').onclick = () => {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+    const L = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//HZAU Schedule Exporter//CN",
+      "CALSCALE:GREGORIAN", "METHOD:PUBLISH", "X-WR-TIMEZONE:Asia/Shanghai"];
+    records.forEach((r, i) => {
+      L.push("BEGIN:VEVENT",
+        `UID:hzau-${r.Date}-${r.StartT.replace(':', '')}-${i}@hzau-schedule`,
+        `DTSTAMP:${stamp}`,
+        `SUMMARY:${icsEsc(subjectOf(r))}`,
+        `DTSTART;TZID=Asia/Shanghai:${icsDT(r.Date, r.StartT)}`,
+        `DTEND;TZID=Asia/Shanghai:${icsDT(r.Date, r.EndT)}`,
+        `LOCATION:${icsEsc(r.Location)}`,
+        `DESCRIPTION:${icsEsc(descOf(r))}`,
+        "STATUS:CONFIRMED",
+        "BEGIN:VALARM", "TRIGGER:-PT15M", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "END:VALARM",
+        "END:VEVENT");
     });
-    ics += "END:VCALENDAR";
-    downloadFile(ics, "university_schedule_plus.ics", "text/calendar");
+    L.push("END:VCALENDAR");
+    downloadFile(L.join("\r\n") + "\r\n", "hzau_schedule.ics", "text/calendar");
   };
 
-  function downloadFile(content, fileName, mimeType) {
-    const blob = new Blob([content], { type: mimeType + ';charset=utf-8;' });
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = fileName;
-    link.click();
-  }
-  document.getElementById('closeM').onclick = () => container.remove();
+  container.querySelector('#closeM').onclick = () => container.remove();
 })();
